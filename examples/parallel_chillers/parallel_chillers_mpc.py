@@ -13,14 +13,18 @@ import importlib.util
 import json
 import logging
 from pathlib import Path
-import sys
+import warnings
 from time import perf_counter
 
 import casadi as ca
 import numpy as np
 
+import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
+
 from mpc_implementation import AdvancedStepMPC, CaminoSolver, ThreePhaseOptions, ThreePhaseSolver, prepare_mpc_initial_guess
+from mpc_implementation import AcadosAdvancedStepMPC, AcadosThreePhaseSolver
+
 from parallel_chillers_model import (
     ChillerConfig, ChillerProblem, COP_COEFFICIENTS, SEED, applied_control,
     build_problem, demand_record, physical_violations,
@@ -38,7 +42,7 @@ N = 15 # 15
 M_O = 2
 MO_MIQP_SLACK_MODE = "ineq_all"
 # Mode	Softened constraints
-# "none"	None 
+# "none"	None
 # "eq"	General equalities
 # "ineq_general"	General inequalities supplied through lbg/ubg
 # "ineq_box"	Eligible continuous-variable bounds
@@ -57,6 +61,10 @@ N_int_sim = 4
 RUN_THREE_PHASE = True
 RUN_AS_MO = True
 RUN_AS_MF = True
+# acados controllers, all with AcadosMixedIntegerOcpSolver (binaries by branch and bound in DAQP):
+RUN_ACADOS_THREE_PHASE = True  # Relaxed SQP -> one MIQP iteration -> SQP with fixed binaries, every step.
+RUN_ACADOS_AS = True  # Preparation: SQP on the shifted guess (see ACADOS_PREPARATION); feedback: one MIQP iteration.
+RUN_ACADOS_AS_MF = True  # As above, binary constraints only in the first M_F intervals.
 RUN_RBC = True
 RUN_BONMIN = False
 RUN_CAMINO = False
@@ -67,12 +75,31 @@ CAMINO_MAX_TIME = 20.0  # Seconds per MPC solve.
 CAMINO_MAX_ITERATIONS = 50
 CAMINO_MIP_SOLVER = "gurobi"
 
-
+# acados: attributes of ocp.solver_options (the counterpart of ipopt_options). The stationarity
+# tolerance is scaled to the cost magnitude; ACADOS_SOFT_PENALTY adds elastic slacks to the nonlinear
+# path constraints and state bounds (a cold-start aid, see AcadosOcp description; None = hard).
+# qp_solver_iter_max: DAQP iteration limit; long horizons need more than the 500 of acados_ocp(), and
+# QPs stopped at the limit let the SQP diverge.
+# globalization: AcadosMixedIntegerOcpSolver forces the full step in the MIQP iteration, so the relaxed
+# and fixed-binary SQPs can use a line search. MERIT_BACKTRACKING with full dual steps costs no extra
+# iterations here (without globalization_full_step_dual, the fixed-binary SQP needs about twice as many);
+# FUNNEL_L1PEN_LINESEARCH made the first MIQP of the advanced-step controllers infeasible at N=40.
+# qp_solver_warm_start: DAQP starts from the previous active set, which cuts the QP iterations of the
+# SQPs by a factor of 2-4 (the branch and bound of the MIQP is unaffected).
+ACADOS_OPTIONS = {"nlp_solver_max_iter": 200, "nlp_solver_tol_stat": 1.0, "qp_solver_iter_max": 5000,
+                  "globalization": "MERIT_BACKTRACKING", "globalization_full_step_dual": 1,
+                  "qp_solver_warm_start": 1}
+ACADOS_SOFT_PENALTY = None
+# Advanced-step preparation: "fixed_binaries" (acados example: SQP with the shifted binaries fixed)
+# or "relaxed" (relaxed SQP, as the RNLP of the CasADi advanced-step controllers).
+ACADOS_PREPARATION = "fixed_binaries"
+ACADOS_CODE_DIRECTORY = Path(__file__).with_name("acados_code")  # Generated C code and json files.
+ACADOS_KINDS = ("acados", "acados_as", "acados_mf")
 
 MIP_SOLVER = "daqp"
 #MIP_SOLVER = "gurobi"
 GUROBI_SEED = 210
-GUROBI_SINGLE_THREAD = True  
+GUROBI_SINGLE_THREAD = True
 GUROBI_OPTIONS = {  # ThreePhase/advanced-step only; CAMINO uses its own settings.
     "Heuristics": 0.01,  # Target 1% of runtime for feasibility heuristics (default: 5%).
     "Presolve": 0,  # Conservative presolve, still enabled.
@@ -116,6 +143,138 @@ def solver_options(
         gurobi_options={"gurobi": settings},
         pycombina_options={"time_grid": np.arange(problem.N+1)*c.dt},
     )
+
+
+# Build the acados OCP with its own code-export directory (every controller needs a unique name).
+def build_acados_ocp(problem: ChillerProblem, name: str, *, code_directory=None, options=None, soft_penalty=None):
+    options = ACADOS_OPTIONS if options is None else options
+    soft_penalty = ACADOS_SOFT_PENALTY if soft_penalty is None else soft_penalty
+    ocp = problem.acados_ocp(name, soft_penalty=soft_penalty, **options)
+    ocp.code_gen_options.code_export_directory = str(Path(code_directory or ACADOS_CODE_DIRECTORY)/name)
+    ocp.code_gen_options.json_file = name+".json"  # Written to the code export directory.
+    return ocp
+
+
+# Index grids (N, n) of the continuous and binary controls in the flat acados decision vector.
+def acados_grids(solver):
+    binary = solver.discrete[solver.control_indices]
+    return solver.control_indices[~binary].reshape(solver.N, -1), solver.control_indices[binary].reshape(solver.N, -1)
+
+
+# Flat acados bounds for the measured state: x0 = [state, previous switches] plus the first-interval
+# adjustments of ChillerProblem.bounds (negative initial cooling within the feasibility tolerance).
+def acados_state_and_bounds(problem, solver, state, previous, allow_negative_initial_cooling=False):
+    lower, upper = solver.default_lbx.copy(), solver.default_ubx.copy()
+    initial = problem.acados_initial_state(state, previous)
+    lower[solver.state_indices[0]] = upper[solver.state_indices[0]] = initial
+    try:
+        first = problem.acados_bounds(state, cooling_tolerance=FEASIBILITY_TOL)
+    except RuntimeError as error:  # Same warning-only guard as the benchmark's CasADi controllers.
+        if not allow_negative_initial_cooling or "negative initial cooling" not in str(error):
+            raise
+        warnings.warn(f"{error} Continuing with nominal control bounds.", RuntimeWarning, stacklevel=2)
+        return initial, lower, upper
+    lower[solver.control_indices[0]], upper[solver.control_indices[0]] = first["lbu_0"], first["ubu_0"]
+    memory = solver.state_indices[1][:problem.model.config.n_x]
+    lower[memory], upper[memory] = first["lbx_1"], first["ubx_1"]
+    return initial, lower, upper
+
+
+class AcadosController:
+    """Closed-loop acados controller (AcadosMixedIntegerOcpSolver), shared by this example and the benchmarks.
+
+    kind: "acados" (three-phase: relaxed SQP -> one MIQP iteration -> fixed-binary SQP, every step),
+    "acados_as" (advanced step, binary constraints on the full horizon) or "acados_mf" (advanced step,
+    binary constraints only in the first ``binary_horizon`` intervals, default M_F).
+    Code generation and compilation happen in the constructor.
+    """
+
+    def __init__(self, problem: ChillerProblem, kind: str, *, binary_horizon: int | None = None,
+                 name: str | None = None, code_directory=None, preparation: str | None = None,
+                 options: dict | None = None, soft_penalty: float | None = None):
+        if kind not in ACADOS_KINDS:
+            raise ValueError(f"Unknown acados controller kind: {kind}")
+        if kind == "acados_mf" and binary_horizon is None:
+            binary_horizon = M_F
+        if kind == "acados_as" and binary_horizon is not None:
+            raise ValueError("acados_as uses the full horizon; use acados_mf for a partial one.")
+        self.problem, self.kind = problem, kind
+        self.binary_horizon = binary_horizon
+        name = name or "chiller_"+kind
+        directory = Path(code_directory or ACADOS_CODE_DIRECTORY)
+        directory.mkdir(parents=True, exist_ok=True)
+        ocp = build_acados_ocp(problem, name, code_directory=directory, options=options, soft_penalty=soft_penalty)
+        if kind == "acados":
+            self.controller = None
+            # Keep the multipliers of the previous step (the primal guess is set anyway): fewer SQP
+            # iterations than starting every step from zero duals.
+            self.solver = AcadosThreePhaseSolver(name, ocp, problem.acados_binary_indices,
+                                                 binary_horizon=binary_horizon, reset_before_solve=False)
+        else:
+            self.controller = AcadosAdvancedStepMPC(
+                name, ocp, problem.acados_binary_indices, binary_horizon=binary_horizon,
+                preparation=ACADOS_PREPARATION if preparation is None else preparation)
+            self.solver = self.controller.solver
+        self.grids = acados_grids(self.solver)
+        self.nominal = ca.DM(self.solver.flatten(*problem.acados_initial_guess()))
+        self.last_solution = None  # Flat acados solution of the previous step (shifted warm start).
+
+    @property
+    def check_nlp(self):
+        """Only the three-phase result is NLP-feasible; the advanced-step result is one SQP iteration."""
+        return self.kind == "acados"
+
+    def step(self, state, previous, raw, filtered, *, allow_negative_initial_cooling=False):
+        """One MPC step for the measured state; raw/filtered are the N-sample forecasts.
+
+        Returns the CasADi decision vector, the preparation and feedback wall times [s] and the details.
+        Raises RuntimeError if a phase fails.
+        """
+        problem, solver, controller = self.problem, self.solver, self.controller
+        start = perf_counter()
+        initial, lower, upper = acados_state_and_bounds(
+            problem, solver, state, previous, allow_negative_initial_cooling)
+        parameter = problem.acados_parameters(raw, filtered)
+        # Shifted previous solution (nominal guess at the first step) with the measured initial state.
+        guess = prepare_mpc_initial_guess(self.nominal, self.last_solution, solver.state_indices,
+                                          *self.grids, initial, True)
+        if controller is None:
+            result = solver.solve(x0=guess, lbx=lower, ubx=upper, p=parameter)
+            prep_time, feedback_time = 0.0, perf_counter()-start
+            details = {"stats": result.stats, "timings": result.timings}
+            check_stats(result.stats)
+            flat = result.solution["x"]
+        else:
+            # As for the CasADi advanced-step controllers, the measured state is used as the predicted
+            # one; the measured data are set again in the feedback phase.
+            preparation = controller.preparation_phase(guess, lower, upper, p=parameter)
+            prep_time = perf_counter()-start
+            details = {"preparation_stats": preparation.stats, "timings": dict(preparation.timings)}
+            if not preparation.stats["preparation_nlp"]["success"]:  # The feedback can still recover.
+                logging.warning("%s: preparation SQP returned %s", self.kind,
+                                preparation.stats["preparation_nlp"]["return_status"])
+            feedback_start = perf_counter()
+            feedback = controller.feedback_phase(lower, upper)
+            feedback_time = perf_counter()-feedback_start
+            details["stats"] = feedback.stats
+            details["timings"].update(feedback.timings)
+            check_stats(feedback.stats)
+            flat = feedback.solution["x"]
+        self.last_solution = ca.DM(flat)
+        return casadi_decision(problem, solver, flat, filtered), prep_time, feedback_time, details
+
+
+# Map a flat acados solution to the CasADi decision vector used by the checks and the plant loop.
+def casadi_decision(problem, solver, flat, filtered):
+    c = problem.model.config
+    states, controls = solver.unflatten(flat)
+    decision = problem.acados_decision(states, controls)
+    if problem.cooling_indices:  # Lifted formulation: acados solves the unlifted one, so recover Q.
+        for k in range(problem.N):
+            stages = problem.model.prediction_cooling(
+                states[k][:c.n_x], controls[k][:2*c.M], controls[k][2*c.M:], filtered[k])
+            decision[problem.cooling_indices[k]] = np.asarray(stages).T.reshape(-1)
+    return decision
 
 
 def check_stats(stats):
@@ -189,11 +348,11 @@ def append_interval(record, model, state, continuous, switches, raw, filtered, p
 
 
 def run_controller(problem, raw, filtered, count, kind):
-    if kind not in ("three_phase", "mo", "mf", "rbc", "bonmin", "camino"):
+    if kind not in ("three_phase", "mo", "mf", "rbc", "bonmin", "camino") + ACADOS_KINDS:
         raise ValueError(f"Unknown controller kind: {kind}")
     model, c = problem.model, problem.model.config
     state, previous = c.initial_state(), c.initial_switches()
-    partial = {"M_f": M_F if kind == "mf" else None, "M_o": M_O if kind == "mo" else None}
+    partial = {"M_f": M_F if kind in ("mf", "acados_mf") else None, "M_o": M_O if kind == "mo" else None}
     record = new_record(state, **partial)
     last_solution = None
     guess = ca.DM(problem.x0)
@@ -213,10 +372,16 @@ def run_controller(problem, raw, filtered, count, kind):
                               max_iterations=CAMINO_MAX_ITERATIONS, hessian_not_psd=True)
     elif kind == "three_phase":
         solver = ThreePhaseSolver("chiller_3p", problem.nlp, problem.discrete, solver_options(problem))
+    elif kind in ACADOS_KINDS:
+        try:  # Code generation and compilation happen here, outside the timed MPC steps.
+            acados = AcadosController(problem, kind)
+        except ImportError as exc:
+            raise RuntimeError(f"acados is unavailable: {exc}") from exc
     else:
         controller = AdvancedStepMPC("chiller_as_"+kind, problem.nlp, problem.discrete,
                                      solver_options(problem, **partial, miqp_slack_mode=(
                                          MO_MIQP_SLACK_MODE if kind == "mo" else MF_MIQP_SLACK_MODE)))
+    nominal = guess
     for k in range(count):
         start, prep_time = perf_counter(), 0.0
         details = {}
@@ -226,6 +391,12 @@ def run_controller(problem, raw, filtered, count, kind):
                 continuous, switches = rbc(state)
                 feedback_time = perf_counter()-start
                 details = {"status": "RBC applied", "timings": {"total_feedback": feedback_time}}
+            elif kind in ACADOS_KINDS:
+                decision, prep_time, feedback_time, details = acados.step(
+                    state, previous, raw[k:k+problem.N], filtered[k:k+problem.N])
+                check_solution(problem, decision, parameter, state, kind, check_nlp=acados.check_nlp,
+                               M_f=partial["M_f"])
+                continuous, switches = applied_control(problem, decision)
             elif controller is not None:
                 if c.lift_Q_expression:
                     shift_start = perf_counter()
@@ -284,7 +455,9 @@ def run_controller(problem, raw, filtered, count, kind):
                                 kind, k, violations)
         except (RuntimeError, ValueError) as exc:
             phase_solver = controller.solver if controller is not None else solver
-            if phase_solver is not None and kind not in ("bonmin", "camino"):
+            if kind in ACADOS_KINDS:
+                details["last_nlp"] = compact_stats(acados.solver._last_nlp_stats)
+            elif phase_solver is not None and kind not in ("bonmin", "camino"):
                 for phase, function in (("last_nlp", phase_solver._nlp_solver),
                                         ("last_miqp", phase_solver._mip_solver),
                                         ("last_fixed_qp", phase_solver._fixed_qp_solver)):
@@ -387,7 +560,9 @@ def save_records(directory, problem, records, raw, filtered, count, mode, *, sav
                 "return_bounds_C": [problem.model.config.temperature_min, problem.model.config.return_max],
                 "COP_coefficients": COP_COEFFICIENTS,
                 "solver_settings": {"gurobi": solver_options(problem).gurobi_options,
-                                    "ipopt": solver_options(problem).ipopt_options},
+                                    "ipopt": solver_options(problem).ipopt_options,
+                                    "acados": {"options": ACADOS_OPTIONS, "soft_penalty": ACADOS_SOFT_PENALTY,
+                                               "preparation": ACADOS_PREPARATION}},
                 "partial_horizons": {label: {key: record.get(key) for key in ("M_f", "M_o")}
                                      for label, record in records.items()},
                 "metrics": summary}
@@ -405,13 +580,17 @@ def main():
                            permanent_on_unit=PERMANENT_ON_UNIT, N_int_ocp=N_int_ocp,
                            N_int_sim=N_int_sim, use_active_flow=USE_ACTIVE_FLOW, lift_Q_expression=LIFT_Q_EXPRESSION)
     enabled = [("3P-MIQP", "three_phase", RUN_THREE_PHASE), (f"AS-MIQP Mo={M_O}", "mo", RUN_AS_MO),
-               (f"AS-MIQP Mf={M_F}", "mf", RUN_AS_MF), ("RBC", "rbc", RUN_RBC),
-               ("Bonmin", "bonmin", RUN_BONMIN), ("CAMINO SBMIQP", "camino", RUN_CAMINO)]
+               (f"AS-MIQP Mf={M_F}", "mf", RUN_AS_MF), ("3P-acados", "acados", RUN_ACADOS_THREE_PHASE),
+               ("AS-acados", "acados_as", RUN_ACADOS_AS), (f"AS-acados Mf={M_F}", "acados_mf", RUN_ACADOS_AS_MF),
+               ("RBC", "rbc", RUN_RBC), ("Bonmin", "bonmin", RUN_BONMIN), ("CAMINO SBMIQP", "camino", RUN_CAMINO)]
     if not any(flag for _, _, flag in enabled):
         raise ValueError("Enable at least one controller.")
+    uses_acados = any(flag and kind in ACADOS_KINDS for _, kind, flag in enabled)
     if RUN_AS_MO and importlib.util.find_spec("pycombina") is None:
         raise RuntimeError("The M_o controller requires PyCombina; install it in this interpreter.")
-    if any(flag and kind not in ("rbc", "bonmin", "camino") for _, kind, flag in enabled) and not ca.has_conic(MIP_SOLVER):
+    if uses_acados and importlib.util.find_spec("acados_template") is None:
+        raise RuntimeError("The acados controllers require acados_template; install acados and its Python interface.")
+    if any(flag and kind not in ("rbc", "bonmin", "camino") + ACADOS_KINDS for _, kind, flag in enabled) and not ca.has_conic(MIP_SOLVER):
         raise RuntimeError(f"CasADi {MIP_SOLVER} conic plugin is unavailable.")
     problem = build_problem(config, N)
     raw, filtered = demand_record(config, count+N)

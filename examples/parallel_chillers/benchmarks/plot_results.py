@@ -36,7 +36,8 @@ PARETO_MO_VALUES = (1, 2, 5, 8, 10)  # Legacy Pareto horizons; match the experim
 PARETO_MF_VALUES = (1, 2, 5, 8, 10)
 MIP_SOLVER = "gurobi"  # Legacy result selection; CAMINO keeps its own backend.
 # AS-MINMPC is the full MIQP without PyCombina; Mo/Mf are partial-horizon advanced-step families.
-METHODS = ("ThreePhase", "CAMINO", "RBC", "AS-MINMPC", "Mo", "Mf")  # Saved methods to load; adding CAMINO never runs it.
+METHODS = ("ThreePhase", "CAMINO", "RBC", "AS-MINMPC", "Mo", "Mf",
+           "acados-3P", "acados-AS", "acados-Mf")  # Saved methods to load; adding CAMINO never runs it.
 REPETITIONS = None  # None=all saved repetitions; (0,)=first only; (0, 1, 2)=first three.
 MATCH_SETTINGS = {"effective.scenario.schema": 4, "job.options.fresh_process": True}  # Current timing/guard/node-recording policy; match the runner's process mode.
 # Normalized cost = method's mean completed-run cost / best such mean, over all loaded methods/horizons in each case.
@@ -55,7 +56,7 @@ SWEEP_GUROBI_NODES = True  # Also plot mean feedback-MIQP node counts; requires 
 TRAJECTORY_SCENARIO = (3, 15)  # Saved (m, N) case for state/control plots; it may differ from the Pareto cases.
 TRAJECTORY_REPETITION = 0  # Saved run index within that case; 0 is its first repetition.
 # Entries are (method, integer horizon): ("Mo", 2) means Mo=2; baselines use None.
-TRAJECTORY_CONTROLLERS = (("RBC", None), ("ThreePhase", None), ("Mo", 2))  # Every chosen method must also be included in METHODS.
+TRAJECTORY_CONTROLLERS = (("RBC", None), ("ThreePhase", None), ("Mo", 2), ("acados-AS", None))  # Every chosen method must also be included in METHODS.
 
 # Single-case Pareto: feedback/preparation; adjacent case pairs: feedback for one case in each panel.
 OUTPUTS = ("tables", "pareto", "sweep", "trajectories")  # Remove a name to skip it; Pareto saves mean/max, sweep linear/log.
@@ -69,7 +70,13 @@ COLUMN_WIDTH = 3.4  # PDF figure width [inches]; 3.4 matches one IEEE column.
 # Presentation only: each method maps to (color, Pareto marker, displayed label).
 STYLE = {"ThreePhase": ("#439b72", "s", "Three-phase"), "CAMINO": ("#b24583", "D", "CAMINO"),
          "RBC": ("#757575", "P", "RBC"), "AS-MINMPC": ("#5b4897", "X", "AS-MINMPC"),
-         "Mo": ("#dd851d", "o", r"$M_o>0$"), "Mf": ("#2878b5", "^", r"$M_f$")}
+         "Mo": ("#dd851d", "o", r"$M_o>0$"), "Mf": ("#2878b5", "^", r"$M_f$"),
+         "acados-3P": ("#8c564b", "h", "acados 3P"), "acados-AS": ("#c0392b", "*", "acados AS"),
+         "acados-Mf": ("#e377c2", "v", r"acados $M_f$")}
+# Method groups: no preparation phase; independent of the CasADi MIQP backend (MIP_SOLVER); horizon families.
+NO_PREPARATION = ("ThreePhase", "CAMINO", "RBC", "acados-3P")
+NO_MIP_BACKEND = ("CAMINO", "RBC", "acados-3P", "acados-AS", "acados-Mf")
+HORIZON_METHODS = ("Mo", "Mf", "acados-Mf")
 
 
 def nested(value, key):
@@ -95,7 +102,7 @@ def read_results(directory, *, scenarios=None, methods=METHODS, repetitions=REPE
                 continue
             if horizons is not None and job["method"] in horizons and job["horizon"] not in horizons[job["method"]]:
                 continue
-            if mip_solver is not None and job["method"] not in ("CAMINO", "RBC") and job["options"]["mip_solver"] != mip_solver:
+            if mip_solver is not None and job["method"] not in NO_MIP_BACKEND and job["options"]["mip_solver"] != mip_solver:
                 continue
             try:
                 if any(nested(meta, key) != value for key, value in (match or {}).items()):
@@ -116,7 +123,7 @@ def read_results(directory, *, scenarios=None, methods=METHODS, repetitions=REPE
         if len({r["meta"]["scenario_key"] for r in runs if r["case"] == case}) > 1:
             raise ValueError(f"Mixed physical/simulation settings for {case}; select MATCH_SETTINGS.")
         backends = {r["job"]["options"]["mip_solver"] for r in runs
-                    if r["case"] == case and r["job"]["method"] not in ("CAMINO", "RBC")}
+                    if r["case"] == case and r["job"]["method"] not in NO_MIP_BACKEND}
         if len(backends) > 1:
             raise ValueError(f"Mixed MIQP backends for {case}; select MIP_SOLVER or a batch manifest.")
     return runs
@@ -141,10 +148,10 @@ def read_batch_results(directory, batch, *, methods=METHODS, repetitions=REPETIT
     # Older campaigns have no manifests. Select each family's configured horizons
     # before duplicate detection and cost normalization, including failed attempts.
     scenarios = SCENARIOS if batch == "pareto" else (SWEEP_SCENARIO,)
-    horizons = {"Mo": PARETO_MO_VALUES, "Mf": PARETO_MF_VALUES} if batch == "pareto" else {
-        "Mo": SWEEP_VALUES, "Mf": SWEEP_VALUES}
+    horizons = {"Mo": PARETO_MO_VALUES, "Mf": PARETO_MF_VALUES, "acados-Mf": PARETO_MF_VALUES} if batch == "pareto" else {
+        "Mo": SWEEP_VALUES, "Mf": SWEEP_VALUES, "acados-Mf": SWEEP_VALUES}
     if batch == "sweep":
-        methods = tuple(m for m in methods if m in ("AS-MINMPC", "Mo", "Mf"))
+        methods = tuple(m for m in methods if m in ("AS-MINMPC", "Mo", "Mf", "acados-AS", "acados-Mf"))
     print(f"No {manifest_path.name}; using explicit legacy {batch} cases/horizons.", flush=True)
     return read_results(directory, scenarios=scenarios, methods=methods, repetitions=repetitions,
                         match=match, horizons=horizons, mip_solver=MIP_SOLVER)
@@ -216,7 +223,7 @@ def pareto(runs, cases, directory, statistic="mean", horizons=None, log_scale=No
                 markersize=4, label=controller_label(method, h))
             panels = zip(("feedback", "prep"), axes) if len(cases) == 1 else (("feedback", axes[case_index]),)
             for phase, ax in panels:
-                if phase == "prep" and method in ("ThreePhase", "CAMINO", "RBC"):
+                if phase == "prep" and method in NO_PREPARATION:
                     continue
                 key = phase if statistic == "mean" else "max_"+phase
                 ax.scatter(group[key], group["normalized"], marker=marker, s=23,
@@ -267,10 +274,16 @@ def feedback_sweep(runs, case, directory, log_scale=False, metric="time"):
     if SWEEP_PERCENTILE_SAMPLES not in ("steps", "run_means"):
         raise ValueError("SWEEP_PERCENTILE_SAMPLES must be 'steps' or 'run_means'.")
     fig, ax = plt.subplots(figsize=(COLUMN_WIDTH, 1.85))
-    for method in ("Mo", "Mf"):
+    # MIQP node counts are recorded for Gurobi only, so the acados family is shown for times only.
+    families = HORIZON_METHODS if metric == "time" else ("Mo", "Mf")
+    plotted = 0
+    for method in families:
         points = sorted((h, g) for (m, h), g in summary.items() if m == method and g["count"])
         if not points:
-            raise ValueError(f"No completed {method} sweep for {case}.")
+            if method in ("Mo", "Mf") and any(m == method for m, _ in summary):
+                raise ValueError(f"No completed {method} sweep for {case}.")
+            continue  # Family not part of this campaign.
+        plotted += 1
         x, mean, low, high = [], [], [], []
         for h, group in points:
             if any(field not in r or not np.all(np.isfinite(r[field])) for r in group["runs"]):
@@ -286,12 +299,16 @@ def feedback_sweep(runs, case, directory, log_scale=False, metric="time"):
         ax.plot(x, mean, color=color, marker=marker, markersize=3.5, label=label)
         if SWEEP_SHOW_BANDS:
             ax.fill_between(x, low, high, color=color, alpha=.18, linewidth=0)
-    baseline = summary.get(("AS-MINMPC", None))
-    if baseline and baseline["count"]:
-        samples = [r.get(field, np.array([np.nan])) for r in baseline["runs"]]
-        if all(np.all(np.isfinite(s)) for s in samples):
-            ax.axhline(np.mean([np.mean(s) for s in samples]), color=STYLE["AS-MINMPC"][0],
-                       linestyle="--", label="AS-MINMPC", linewidth=.8)
+    if not plotted:
+        plt.close(fig)
+        raise ValueError(f"No completed sweep for {case}.")
+    for method in ("AS-MINMPC", "acados-AS") if metric == "time" else ("AS-MINMPC",):
+        baseline = summary.get((method, None))
+        if baseline and baseline["count"]:
+            samples = [r.get(field, np.array([np.nan])) for r in baseline["runs"]]
+            if all(np.all(np.isfinite(s)) for s in samples):
+                ax.axhline(np.mean([np.mean(s) for s in samples]), color=STYLE[method][0],
+                           linestyle="--", label=STYLE[method][2], linewidth=.8)
     ax.set(xlabel=rf"Integer horizon $M_o$ / $M_f$ ($m={case[0]},N={case[1]}$)",
            ylabel="Feedback [s]" if metric == "time" else "MIQP nodes / step")
     ax.set_yscale("log" if log_scale else "linear")
@@ -301,7 +318,7 @@ def feedback_sweep(runs, case, directory, log_scale=False, metric="time"):
         handles.append(Patch(facecolor="gray", alpha=.18,
             label=f"{SWEEP_PERCENTILES[0]:g}-{SWEEP_PERCENTILES[1]:g}% {'steps' if SWEEP_PERCENTILE_SAMPLES == 'steps' else 'run means'}"))
     ax.legend(handles=handles, ncol=2, framealpha=.75, edgecolor="none")
-    horizons = sorted({h for method, h in summary if method in ("Mo", "Mf")})
+    horizons = sorted({h for method, h in summary if method in HORIZON_METHODS})
     if len(horizons) > 8:
         ax.xaxis.set_major_locator(MaxNLocator(nbins=6, integer=True))
     else:
@@ -312,7 +329,11 @@ def feedback_sweep(runs, case, directory, log_scale=False, metric="time"):
 
 
 def controller_label(method, h):
-    return rf"$M_{'o' if method == 'Mo' else 'f'}={h}$" if h is not None else STYLE[method][2]
+    if h is None:
+        return STYLE[method][2]
+    if method == "acados-Mf":
+        return rf"acados $M_f={h}$"
+    return rf"$M_{'o' if method == 'Mo' else 'f'}={h}$"
 
 
 def trajectory(runs, case, repetition, controllers, directory, third=None):
@@ -409,7 +430,7 @@ def latex_tables(runs, case, horizons, directory, *, include_rbc=True):
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
     def cell(key, field):
-        if field == "prep" and key[0] in ("ThreePhase", "CAMINO", "RBC"):
+        if field == "prep" and key[0] in NO_PREPARATION:
             return r"\textemdash"
         group = summary.get(key)
         if group is None:
@@ -419,13 +440,22 @@ def latex_tables(runs, case, horizons, directory, *, include_rbc=True):
         value = f"{group[field]:.2f}" if field == "normalized" else f"{group[field]:.4f}"
         return value + (r"$^{\dagger}$" if field == "normalized" and group["failed"] else "")
     rows = []
+    names = {"ThreePhase": "Three-phase", "acados-3P": "acados 3P", "acados-AS": "acados AS"}
     for method in ("AS-MINMPC", "ThreePhase", "CAMINO") + (("RBC",) if include_rbc else ()):
-        name = {"ThreePhase": "Three-phase"}.get(method, method)
-        rows.append(name + " & " + " & ".join(cell((method, None), f) for f in ("normalized", "prep", "feedback")) + r" \\")
+        rows.append(names.get(method, method) + " & " + " & ".join(cell((method, None), f) for f in ("normalized", "prep", "feedback")) + r" \\")
     rows.append(r"\midrule")
     for h in horizons:
         pairs = [cell(("Mo", h), f) + " / " + cell(("Mf", h), f) for f in ("normalized", "prep", "feedback")]
         rows.append(rf"$M_o=M_f={h}$ & " + " & ".join(pairs) + r" \\")
+    acados = [key for key in summary if key[0] in ("acados-3P", "acados-AS", "acados-Mf")]
+    if acados:  # acados (AcadosMixedIntegerOcpSolver) rows, only when such runs were loaded.
+        rows.append(r"\midrule")
+        for method in ("acados-AS", "acados-3P"):
+            if (method, None) in summary:
+                rows.append(names[method] + " & " + " & ".join(cell((method, None), f) for f in ("normalized", "prep", "feedback")) + r" \\")
+        for h in horizons:
+            if ("acados-Mf", h) in summary:
+                rows.append(rf"acados $M_f={h}$ & " + " & ".join(cell(("acados-Mf", h), f) for f in ("normalized", "prep", "feedback")) + r" \\")
     failed = sum(g["failed"] for g in summary.values())
     counts = sorted({g["count"] for g in summary.values()})
     repetitions = ",".join(map(str, counts))

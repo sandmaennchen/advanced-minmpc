@@ -24,7 +24,8 @@ SWEEP_CASE = (3, 10)  # Fixed (chiller count, prediction horizon) for the feedba
 SWEEP_VALUES = tuple(range(1, 10))  # Positive Mf/Mo sweep values; AS-MINMPC supplies the full-horizon baseline.
 SELECTED_BATCHES = ("pareto","sweep", "camino")  # Same meanings as the main runner; add "camino" to include CAMINO.
 #SELECTED_BATCHES = ("pareto", "sweep", "camino")  # Same meanings as the main runner; add "camino" to include CAMINO.
-METHODS = ("ThreePhase", "CAMINO", "RBC", "AS-MINMPC", "Mo", "Mf")  # Available methods; CAMINO needs the camino batch.
+METHODS = ("ThreePhase", "CAMINO", "RBC", "AS-MINMPC", "Mo", "Mf",
+           "acados-3P", "acados-AS", "acados-Mf")  # Available methods; CAMINO needs the camino batch.
 # MIP_SOLVER = bench.MIP_SOLVER  # Gurobi; CAMINO keeps its separate default.
 MIP_SOLVER = "daqp"
 HESSIAN_EPSILON = bench.HESSIAN_EPSILON  # Minimum Hessian eigenvalue; inherits the main benchmark's 1e-4 default.
@@ -82,7 +83,7 @@ def main():
         repetitions=None) if "sweep" in SELECTED_BATCHES else []
     paths, report_errors = reports.generate_reports(pareto_runs, OUTPUT_DIRECTORY / "figures", OUTPUT_DIRECTORY / "tables",
         cases=cases, table_cases=cases[:1], table_horizons=MO_VALUES, sweep_case=SWEEP_CASE,
-        sweep_runs=sweep_runs, trajectory_case=cases[-1], controllers=(("RBC", None), ("ThreePhase", None), ("Mo", 2)), outputs=outputs)
+        sweep_runs=sweep_runs, trajectory_case=cases[-1], controllers=(("RBC", None), ("ThreePhase", None), ("Mo", 2), ("acados-AS", None)), outputs=outputs)
     failed = sum(not run["valid"] for run in runs)
     print(f"Smoke {'PASS' if not (failed or errors or report_errors) else 'FAIL'}: "
           f"{len(runs)-failed}/{len(runs)} complete ({counts['skipped']} reused); {len(paths)} PDFs; "

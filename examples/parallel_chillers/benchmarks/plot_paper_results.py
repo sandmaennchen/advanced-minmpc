@@ -26,7 +26,7 @@ FIGURES_DIRECTORY = HERE / "figures" / "paper"  # Keeps the existing report figu
 OUTPUTS = ("pareto", "trajectories", "sweep")  # Remove a name to skip that figure type.
 
 SCENARIOS = ((3, 15), (3, 20))  # Two panels: (number of binary controls n_v, prediction horizon N).
-METHODS = ("ThreePhase", "CAMINO", "RBC", "AS-MINMPC", "Mo", "Mf")
+METHODS = ("ThreePhase", "CAMINO", "RBC", "AS-MINMPC", "Mo", "Mf", "acados-3P", "acados-AS", "acados-Mf")
 MIP_SOLVER = "daqp"  # Select the backend used for the saved MIQP runs.
 REPETITIONS = None  # None loads all saved repetitions; (0,) selects only the first.
 MATCH_SETTINGS = {"effective.scenario.schema": 4, "job.options.fresh_process": True}
@@ -43,7 +43,7 @@ PARETO_COST_ALLOWANCE_PERCENT = 1.0  # Cost margin above the lowest measured opt
 
 TRAJECTORY_SCENARIO = (3, 15)
 TRAJECTORY_REPETITION = 0
-TRAJECTORY_CONTROLLERS = (("RBC", None), ("ThreePhase", None), ("Mo", 2))  # Baselines use None; Mo/Mf use the desired horizon.
+TRAJECTORY_CONTROLLERS = (("RBC", None), ("ThreePhase", None), ("Mo", 2), ("acados-AS", None))  # Baselines use None; Mo/Mf/acados-Mf use the desired horizon.
 TRAJECTORY_LEGEND_COLUMNS = 4  # Legend sits between the two trajectory rows.
 TRAJECTORY_HEIGHT = 2.3  # Total figure height [inches], including the middle legend.
 
@@ -114,7 +114,8 @@ def print_pareto_summary(runs, cases):
             fast, low = valid[fastest], valid[best]
             print(f"  Fastest optimizer: {name(fastest)}, {fast[field]:.4f} s; "
                   f"cost {fast['cost']:.6g} (normalized {fast['normalized']:.4f}).", flush=True)
-            references = [key for key in (("ThreePhase", None), ("CAMINO", None), ("AS-MINMPC", None)) if key in valid]
+            references = [key for key in (("ThreePhase", None), ("CAMINO", None), ("AS-MINMPC", None),
+                                          ("acados-3P", None), ("acados-AS", None)) if key in valid]
             slowest = max(valid, key=lambda k: valid[k][field])
             if slowest not in references:
                 references.append(slowest)
@@ -289,7 +290,7 @@ def sweep(runs, logarithmic):
     fig, ax = plt.subplots(figsize=(FIGURE_WIDTH, 1.6))
     fig.subplots_adjust(left=.18, right=.98, top=.96)
     handles = []
-    for method in ("Mo", "Mf"):
+    for method in reports.HORIZON_METHODS:
         points = sorted((h, g) for (m, h), g in summary.items() if m == method and g["count"]
                         and (SWEEP_VALUES is None or h in SWEEP_VALUES))
         if not points:
@@ -314,6 +315,12 @@ def sweep(runs, logarithmic):
     if not handles:
         plt.close(fig)
         raise ValueError(f"No completed sweep runs for {SWEEP_SCENARIO}.")
+    for method in ("AS-MINMPC", "acados-AS"):  # Full-horizon advanced-step baselines.
+        group = summary.get((method, None))
+        if group and group["count"]:
+            line = ax.axhline(np.mean([np.mean(r["feedback"]) for r in group["runs"]]), color=reports.STYLE[method][0],
+                              linestyle="--", linewidth=.8, label=reports.STYLE[method][2])
+            handles.append(line)
     if SWEEP_SHOW_95_PERCENT_BAND:
         handles.append(Patch(facecolor="gray", alpha=.18, label="95% of step times"))
     ax.set(xlabel=rf"Integer horizon $M_o$ / $M_f$ ($n_v={SWEEP_SCENARIO[0]},\ N={SWEEP_SCENARIO[1]}$)",

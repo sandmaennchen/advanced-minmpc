@@ -7,6 +7,16 @@ Parameters and bounds: paper Table 1; actuator conventions: pnnl/MI-DPC.
 Demand data: chiller_staging_with_ramp_limits/results/{RBC,MIDPC}/data_N15_Ts_180_M_3.pt.
 Controls optionally use active mass flow a=v*m instead of the paper's mass flow m.
 Model implementation and data: https://github.com/pnnl/MI-DPC
+
+Besides the CasADi/IPOPT multiple-shooting MINLP (``build_problem``), ChillerModel and
+ChillerProblem also describe the same model and OCP for acados:
+
+    model = ChillerModel(config).acados_model()    # AcadosModel
+    ocp = build_problem(config, N).acados_ocp()    # AcadosOcp
+
+In the acados description the switches v are the last M entries of the control vector
+(``ChillerProblem.acados_binary_indices``), declared binary via ``ocp.constraints.idxbinu``;
+they are handled by ``AcadosMixedIntegerOcpSolver`` (branch and bound in the QP solver DAQP).
 """
 from __future__ import annotations
 
@@ -227,6 +237,63 @@ class ChillerModel:
             outputs = self.evaluate(state, continuous, switches)
         return float(self.cost_expression(outputs, switches, raw, previous))
 
+    # Describe one shooting interval of the OCP as an acados model (discrete RK4 dynamics).
+    def acados_model(self, name: str = "chiller"):
+        """Return the stage model of Eqs. (1)-(4) as an ``AcadosModel``.
+
+        Layout (all symbolic quantities are CasADi SX, as preferred by acados):
+
+        * ``x = [x_phys (n_x), v_prev (M)]``: the physical state of the CasADi model, i.e.
+          return/supply temperatures (+ previous-cooling memory with ramp limits), augmented
+          by the previously applied switches so that the switching penalty of Eq. (4a)
+          becomes a stage cost, ``v_prev_{k+1} = v_k``. The initial ``v_prev`` is the applied
+          switch history that the CasADi problem passes through its parameter vector.
+        * ``u = [flow (M), T_set (M), v (M)]``: continuous controls as in the CasADi model
+          (active flow ``a=v*m`` or mass flow ``m``, per ``use_active_flow``) followed by the
+          switches, which are *relaxed* here (acados has no integer variables).
+        * ``p = [raw_demand, filtered_load]`` per stage (Eq. (2) forecasts).
+        * ``disc_dyn_expr``: the same unclipped RK4 map as ``prediction_integrator`` (Eq. (4b),
+          ``N_int_ocp`` substeps). Use ``integrator_type="DISCRETE"``.
+        * ``cost_expr_ext_cost``: stage cost of Eq. (4a) (EXTERNAL cost); no terminal cost.
+        * ``con_h_expr``: ``q/capacity`` (Eqs. (1a), (4g)) and, with ramp limits,
+          ``(q - q_prev)/capacity`` (Sec. 4.3); bounds are set in ``ChillerProblem.acados_ocp``.
+        """
+        from acados_template import AcadosModel
+        c = self.config
+        x = ca.SX.sym("x", c.n_x)
+        v_prev = ca.SX.sym("v_prev", c.M)
+        u = ca.SX.sym("u", 2 * c.M)
+        v = ca.SX.sym("v", c.M)
+        p = ca.SX.sym("p", 2)
+        raw, load = p[0], p[1]
+        # The existing MX Functions evaluate on SX arguments and are inlined, so the acados
+        # description is guaranteed to use exactly the same equations as the CasADi one.
+        outputs = self.prediction_outputs(x, u, v)
+        q = outputs[0]
+        next_x = self.prediction_integrator(x, u, v, load)  # Eq. (4b).
+        h = [q / c.capacity]  # Eqs. (1a), (4g).
+        if c.with_ramp_limits:
+            h.append((q - x[c.n_thermal:]) / c.capacity)  # Sec. 4.3: source ramp bound.
+
+        model = AcadosModel()
+        model.name = name
+        model.x = ca.vertcat(x, v_prev)
+        model.u = ca.vertcat(u, v)
+        model.p = p
+        model.disc_dyn_expr = ca.vertcat(next_x, v)  # Eq. (4b); v_prev+ = v.
+        model.cost_expr_ext_cost = self.cost_expression(outputs, v, raw, v_prev)  # Eq. (4a).
+        model.cost_expr_ext_cost_0 = model.cost_expr_ext_cost  # Initial stage: same cost.
+        model.cost_expr_ext_cost_e = ca.SX(0)  # Eq. (4a) has no terminal term.
+        model.con_h_expr = ca.vertcat(*h)
+        model.con_h_expr_0 = model.con_h_expr  # Initial stage has its own (looser) bounds.
+        thermal = ["T_return"] + [f"T_supply_{i}" for i in range(c.M)]
+        memory = [f"q_prev_{i}" for i in range(c.n_x - c.n_thermal)]
+        model.x_labels = thermal + memory + [f"v_prev_{i}" for i in range(c.M)]
+        model.u_labels = ([f"flow_{i}" for i in range(c.M)] + [f"T_set_{i}" for i in range(c.M)]
+                          + [f"v_{i}" for i in range(c.M)])
+        model.p_labels = ["raw_demand", "filtered_load"]
+        return model
+
 
 @dataclass
 class ChillerProblem:
@@ -286,6 +353,199 @@ class ChillerProblem:
                         flow_limit *= float(upper[switch_index])
                     lower[memory_index] = c.eta_r*c.cp*flow_limit*difference
         return lower, upper
+
+    # ------------------------------------------------------------------------------------
+    # acados description of the same OCP.
+    # ------------------------------------------------------------------------------------
+
+    # Indices of the (relaxed) switches v inside the acados control vector u = [flow, T_set, v].
+    @property
+    def acados_binary_indices(self):
+        M = self.model.config.M
+        return list(range(2*M, 3*M))
+
+    # Describe Eq. (4) as an AcadosOcp with relaxed switches.
+    def acados_ocp(self, name: str = "chiller", soft_penalty: float | None = None, **solver_options):
+        """Return the OCP of Eq. (4) as an ``AcadosOcp``.
+
+        Differences to the CasADi/IPOPT problem, all inherent to acados:
+
+        * Single shooting nodes are acados' own; the multiple-shooting continuity Eq. (4b)
+          is the ``DISCRETE`` dynamics of ``ChillerModel.acados_model``. ``lift_Q_expression``
+          is therefore ignored (it does not change the feasible set, only the NLP structure).
+        * Integrality, Eq. (4i): the switches are controls in ``[v_min, 1]``
+          (``acados_binary_indices``) declared binary via ``constraints.idxbinu``. This requires
+          the QP solver ``PARTIAL_CONDENSING_DAQP`` and ``AcadosMixedIntegerOcpSolver``, which
+          enforces them by branch and bound in the QP (a plain ``AcadosOcpSolver`` also does,
+          in every SQP iteration).
+        * Measurement-dependent data is not part of the OCP object. Per solve, set the initial
+          state, parameters and first-interval bounds with ``acados_update(solver, ...)``.
+        * The switching penalty of Eq. (4a) uses the augmented state ``v_prev``.
+        * Cost scaling is set to 1 (acados otherwise multiplies stage costs by the step size)
+          so that objective values match the CasADi problem.
+
+        ``soft_penalty`` (default None = hard constraints, as in the CasADi problem) adds
+        elastic slacks with that linear penalty to the nonlinear path constraints (cooling
+        capacity/ramp) and the state bounds. This keeps the SQP's QPs feasible when starting
+        far from a feasible trajectory (cold start). It is only an aid: it is not guaranteed
+        to converge, the result can be slightly infeasible for the hard problem (check the
+        violations), and very large penalties can make the QPs ill-conditioned. Prefer warm
+        starts from the shifted previous solution.
+
+        ``solver_options`` override attributes of ``ocp.solver_options``, e.g.
+        ``acados_ocp(nlp_solver_max_iter=200, globalization="MERIT_BACKTRACKING")``.
+        """
+        from acados_template import AcadosOcp, ACADOS_INFTY
+        c, N, M, n_x = self.model.config, self.N, self.model.config.M, self.model.config.n_x
+        inf = ACADOS_INFTY
+        ocp = AcadosOcp()
+        ocp.model = self.model.acados_model(name)
+        nx, nu = n_x + M, 3*M
+        ocp.parameter_values = np.zeros(2)
+
+        # Cost: external stage cost of Eq. (4a), no terminal cost.
+        ocp.cost.cost_type = "EXTERNAL"
+        ocp.cost.cost_type_0 = "EXTERNAL"
+        ocp.cost.cost_type_e = "EXTERNAL"
+
+        # Box bounds, taken from the CasADi problem so that both descriptions stay consistent.
+        lower, upper = (np.asarray(a, dtype=float).reshape(-1) for a in (self.lbx, self.ubx))
+        cont, binary = self.continuous_control_indices[0], self.binary_indices[0]
+        ocp.constraints.idxbu = np.arange(nu)  # Eqs. (4e), (4i), (7g).
+        ocp.constraints.idxbinu = np.asarray(self.acados_binary_indices)  # Eq. (4i): v binary.
+        ocp.constraints.lbu = np.r_[lower[cont], lower[binary]]
+        ocp.constraints.ubu = np.r_[upper[cont], upper[binary]]
+        ocp.constraints.idxbx = np.arange(n_x)  # Eq. (4f): states X1..X_{N-1}.
+        ocp.constraints.lbx = lower[self.state_indices[1]]
+        ocp.constraints.ubx = upper[self.state_indices[1]]
+        ocp.constraints.idxbx_e = np.arange(n_x)
+        ocp.constraints.lbx_e = lower[self.state_indices[N]]
+        ocp.constraints.ubx_e = upper[self.state_indices[N]]
+        ocp.constraints.x0 = np.r_[lower[self.state_indices[0]], c.initial_switches()]  # Eq. (4j).
+
+        # Linear path constraints on controls: Eq. (4d) and, with active flow, Eq. (4e).
+        rows = 1 + (2*M if c.use_active_flow else 0)
+        C, D = np.zeros((rows, nx)), np.zeros((rows, nu))
+        lg, ug = np.zeros(rows), np.zeros(rows)
+        D[0, 2*M:] = 1.0  # Eq. (4d): sum(v) >= 1.
+        lg[0], ug[0] = 1.0, inf
+        if c.use_active_flow:
+            for i in range(M):
+                D[1+i, [i, 2*M+i]] = [1.0, -c.flow_min]  # a_i - flow_min*v_i >= 0.
+                lg[1+i], ug[1+i] = 0.0, inf
+                D[1+M+i, [i, 2*M+i]] = [1.0, -c.flow_max]  # a_i - flow_max*v_i <= 0.
+                lg[1+M+i], ug[1+M+i] = -inf, 0.0
+        ocp.constraints.C, ocp.constraints.D = C, D
+        ocp.constraints.lg, ocp.constraints.ug = lg, ug
+
+        # Nonlinear path constraints: capacity/nonnegative cooling (4g) and ramp bound.
+        lh, uh = np.zeros(M), np.ones(M)
+        if c.with_ramp_limits:
+            lh, uh = np.r_[lh, np.full(M, -c.ramp_fraction)], np.r_[uh, np.full(M, c.ramp_fraction)]
+        ocp.constraints.lh, ocp.constraints.uh = lh, uh
+        # At k=0 the state is fixed; nonnegative cooling is enforced through the switch/flow
+        # bounds of acados_bounds(), as in bounds() (no lower bound on q_0 here).
+        lh_0 = lh.copy()
+        lh_0[:M] = -inf
+        ocp.constraints.lh_0, ocp.constraints.uh_0 = lh_0, uh.copy()
+
+        if soft_penalty is not None:
+            if not np.isfinite(soft_penalty) or soft_penalty <= 0:
+                raise ValueError("soft_penalty must be positive and finite.")
+            cost, con = ocp.cost, ocp.constraints
+            nh = len(lh)
+            ramp_rows = np.arange(M, nh)  # Stage 0: only two-sided ramp rows are softened.
+            con.idxsh, con.idxsh_0 = np.arange(nh), ramp_rows
+            con.idxsbx, con.idxsbx_e = np.arange(n_x), np.arange(n_x)
+            for suffix, count in (("", nh + n_x), ("_0", len(ramp_rows)), ("_e", n_x)):
+                for field_name, value in (("zl", soft_penalty), ("zu", soft_penalty),
+                                          ("Zl", 1e-2), ("Zu", 1e-2)):
+                    setattr(cost, field_name + suffix, np.full(count, value))
+
+        # Solver options: SQP with exact Hessian and the discrete RK4 map; DAQP for the binaries.
+        opts = ocp.solver_options
+        opts.N_horizon = N
+        opts.tf = N * c.dt
+        opts.integrator_type = "DISCRETE"
+        opts.nlp_solver_type = "SQP"
+        opts.hessian_approx = "EXACT"
+        opts.qp_solver = "PARTIAL_CONDENSING_DAQP"  # Required for binary controls.
+        opts.regularize_method = "PROJECT"  # Exact Hessian of the COP cost can be indefinite.
+        opts.reg_adaptive_eps = True
+        opts.nlp_solver_tol_stat = 1e-4  # Cost is O(1e3); setpoints of idle units are flat directions.
+        opts.nlp_solver_tol_eq = 1e-5
+        opts.nlp_solver_tol_ineq = 1e-5
+        opts.nlp_solver_tol_comp = 1e-5
+        opts.qp_solver_abs_subopt = 1e-3  # Branch-and-bound gaps of DAQP.
+        opts.qp_solver_rel_subopt = 1e-6
+        opts.qp_solver_iter_max = 500
+        opts.cost_scaling = np.ones(N + 1)
+        opts.nlp_solver_max_iter = 100
+        for key, value in solver_options.items():
+            if not hasattr(opts, key):
+                raise AttributeError(f"Unknown acados solver option: {key}")
+            setattr(opts, key, value)
+        return ocp
+
+    # Pack the measured state and the previously applied switches into the acados x0.
+    def acados_initial_state(self, state, previous):
+        c = self.model.config
+        state, previous = (np.asarray(a, dtype=float).reshape(-1) for a in (state, previous))
+        if len(state) != c.n_x or len(previous) != c.M:
+            raise ValueError("state must have n_x entries and previous must have M entries.")
+        return np.r_[state, previous]
+
+    # Stack per-stage acados parameters [raw, filtered]; stage N carries no cost and repeats the last row.
+    def acados_parameters(self, raw, filtered):
+        if len(raw) != self.N or len(filtered) != self.N:
+            raise ValueError("Each demand forecast must have N samples.")
+        p = np.column_stack([np.asarray(raw, dtype=float), np.asarray(filtered, dtype=float)])
+        return np.vstack([p, p[-1:]])
+
+    # First-interval control bounds and first-node memory bounds of bounds(), in acados layout.
+    def acados_bounds(self, state, cooling_tolerance=0.0):
+        lower, upper = (np.asarray(a, dtype=float).reshape(-1) for a in self.bounds(state, cooling_tolerance))
+        cont, binary = self.continuous_control_indices[0], self.binary_indices[0]
+        n_x = self.model.config.n_x
+        return {"lbu_0": np.r_[lower[cont], lower[binary]], "ubu_0": np.r_[upper[cont], upper[binary]],
+                "lbx_1": lower[self.state_indices[1]][:n_x], "ubx_1": upper[self.state_indices[1]][:n_x]}
+
+    # Set measured state, switch history, forecasts and first-interval bounds on an AcadosOcpSolver.
+    def acados_update(self, solver, state, previous, raw, filtered, cooling_tolerance=0.0):
+        x0 = self.acados_initial_state(state, previous)
+        solver.set(0, "lbx", x0)  # Eq. (4j).
+        solver.set(0, "ubx", x0)
+        for k, p in enumerate(self.acados_parameters(raw, filtered)):
+            solver.set(k, "p", p)
+        b = self.acados_bounds(state, cooling_tolerance)
+        solver.set(0, "lbu", b["lbu_0"])
+        solver.set(0, "ubu", b["ubu_0"])
+        solver.set(1, "lbx", b["lbx_1"])
+        solver.set(1, "ubx", b["ubx_1"])
+        return x0
+
+    # A CasADi decision vector (default: the nominal guess x0) as (N+1, nx) states and (N, nu)
+    # controls for acados; previous switches default to the initial switches.
+    def acados_initial_guess(self, decision=None, previous=None):
+        c = self.model.config
+        w = np.asarray(self.x0 if decision is None else decision, dtype=float).reshape(-1)
+        first = c.initial_switches() if previous is None else np.asarray(previous, dtype=float).reshape(-1)
+        previous = [first] + [w[idx] for idx in self.binary_indices]
+        xs = np.array([np.r_[w[idx], previous[k]] for k, idx in enumerate(self.state_indices)])
+        us = np.array([np.r_[w[u], w[v]] for u, v in zip(self.continuous_control_indices, self.binary_indices)])
+        return xs, us
+
+    # Map an acados trajectory back to a CasADi decision vector (e.g. for applied_control()).
+    def acados_decision(self, xs, us):
+        """Entries not present in acados (lifted cooling variables) keep their initial guess."""
+        w = np.asarray(self.x0, dtype=float).reshape(-1).copy()
+        n_x, M = self.model.config.n_x, self.model.config.M
+        for k, idx in enumerate(self.state_indices):
+            w[idx] = np.asarray(xs[k], dtype=float)[:n_x]
+        for k in range(self.N):
+            w[self.continuous_control_indices[k]] = np.asarray(us[k], dtype=float)[:2*M]
+            w[self.binary_indices[k]] = np.asarray(us[k], dtype=float)[2*M:]
+        return w
 
 
 # Assemble the multiple-shooting MINLP, nominal guess, bounds, and index maps.

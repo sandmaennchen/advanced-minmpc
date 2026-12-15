@@ -42,8 +42,11 @@ SWEEP_VALUES = tuple(range(1, 31, 2))  # Positive Mf/Mo sweep horizons 1 through
 # Batches: pareto=selected (m,N) pairs without CAMINO; sweep=SWEEP_CASE; camino=CAMINO only.
 SELECTED_BATCHES = ("pareto", "sweep", "camino")  # Select one or several batches; matching completed runs are reused.
 # AS-MINMPC=full-horizon advanced-step MIQP without PyCombina; CAMINO needs the camino batch.
-# METHODS = ("ThreePhase", "RBC", "AS-MINMPC", "Mo", "Mf", "CAMINO")
-METHODS = ("ThreePhase", "RBC", "AS-MINMPC", "Mo", "Mf")  # Remove names to disable methods within selected batches.
+# acados (AcadosMixedIntegerOcpSolver, binaries by DAQP branch and bound): acados-3P=relaxed SQP ->
+# one MIQP iteration -> fixed-binary SQP; acados-AS=advanced step on the full horizon; acados-Mf=advanced
+# step with binary constraints in the first Mf intervals (MF_VALUES; sweep values in the sweep batch).
+# METHODS = ("ThreePhase", "RBC", "AS-MINMPC", "Mo", "Mf", "CAMINO", "acados-3P", "acados-AS", "acados-Mf")
+METHODS = ("ThreePhase", "RBC", "AS-MINMPC", "Mo", "Mf", "acados-3P", "acados-AS", "acados-Mf")  # Remove names to disable methods within selected batches.
 N_MPC = 240  # Applied control moves; duration=N_MPC*DT/86400 days (240 moves at 180 s = 0.5 days).
 REPETITIONS = 1  # Complete closed-loop runs per setting; each repetition saves its own NPZ.
 OVERWRITE = False  # True reruns matching completed runs; False reuses them; failed runs are retried.
@@ -85,8 +88,16 @@ CAMINO_MAX_TIME = 15  # Time budget [s] for each CAMINO MPC solve, not the whole
 CAMINO_MAX_ITERATIONS = mpc.CAMINO_MAX_ITERATIONS  # SBMIQP iterations per MPC solve; None adds no iteration cap.
 CAMINO_MIP_SOLVER = mpc.CAMINO_MIP_SOLVER  # CAMINO's own MIP backend, independent of MIP_SOLVER.
 FEASIBILITY_TOL = mpc.FEASIBILITY_TOL  # Absolute tolerance used in benchmark solution checks.
+ACADOS_OPTIONS = mpc.ACADOS_OPTIONS  # acados solver options (ocp.solver_options attributes).
+ACADOS_PREPARATION = mpc.ACADOS_PREPARATION  # acados advanced-step preparation: "fixed_binaries" or "relaxed".
+ACADOS_SOFT_PENALTY = mpc.ACADOS_SOFT_PENALTY  # Optional elastic slacks in the acados OCP; None = hard constraints.
 SOLVER_LOGS = False  # Enable INFO solver summaries; visible when FRESH_PROCESS=False.
 SCHEMA = 4  # Wall-clock timings, warning-only initial cooling guard, and optional native Gurobi node counts.
+
+
+ACADOS_METHODS = {"acados-3P": "acados", "acados-AS": "acados_as", "acados-Mf": "acados_mf"}  # -> example kinds.
+ADVANCED_STEP_METHODS = ("AS-MINMPC", "Mo", "Mf", "acados-AS", "acados-Mf")  # Methods with a preparation phase.
+ALL_METHODS = ("ThreePhase", "CAMINO", "RBC", "AS-MINMPC", "Mo", "Mf", *ACADOS_METHODS)
 
 
 def json_text(value):
@@ -110,6 +121,7 @@ def settings():
                 gurobi_options=GUROBI_OPTIONS, gurobi_time_limit=GUROBI_TIME_LIMIT,
                 camino_time=CAMINO_MAX_TIME, camino_iterations=CAMINO_MAX_ITERATIONS,
                 camino_backend=CAMINO_MIP_SOLVER, feasibility_tol=FEASIBILITY_TOL,
+                acados=dict(options=ACADOS_OPTIONS, preparation=ACADOS_PREPARATION, soft_penalty=ACADOS_SOFT_PENALTY),
                 solver_logs=SOLVER_LOGS)
 
 
@@ -122,9 +134,9 @@ def make_jobs(cases, methods, mf_values, mo_values, repetitions, steps, options=
         if m < 1 or n < 2:
             raise ValueError("Require m >= 1 and N >= 2.")
         for method in methods:
-            if method not in ("ThreePhase", "CAMINO", "RBC", "AS-MINMPC", "Mo", "Mf"):
+            if method not in ALL_METHODS:
                 raise ValueError(f"Unknown method: {method}")
-            horizons = mo_values if method == "Mo" else mf_values if method == "Mf" else (None,)
+            horizons = mo_values if method == "Mo" else mf_values if method in ("Mf", "acados-Mf") else (None,)
             for h in horizons:
                 if h is not None and (not isinstance(h, int) or not 1 <= h <= n):
                     raise ValueError(f"{method} horizon {h} must be in [1, {n}].")
@@ -141,6 +153,8 @@ def describe(options):
           f"PyCombina warm start={options['pycombina_warm_start']}; Mo requires PyCombina in prep.")
     print(f"All MIQP slacks={options['miqp_slack']}, Hessian epsilon={options['hessian_epsilon']:g}; "
           "AS-MINMPC uses the full horizon without PyCombina.")
+    print(f"acados: preparation={options['acados']['preparation']}, options={options['acados']['options']}, "
+          f"soft penalty={options['acados']['soft_penalty']}.")
     print(f"Limits: IPOPT={options['ipopt_max_time']}, Gurobi={options['gurobi_time_limit']}, "
           f"CAMINO={options['camino_time']}s/call, {options['camino_iterations']} iterations "
           "(CAMINO retains its own native tolerances).", flush=True)
@@ -165,6 +179,8 @@ def identity(job):
     keys = ["shift", "feasibility_tol"] if method != "RBC" else []
     if method == "CAMINO":
         keys += ["camino_time", "camino_iterations", "camino_backend"]
+    elif method in ACADOS_METHODS:
+        keys += ["acados"]
     elif method != "RBC":
         keys += ["mip_solver", "seed", "single_thread", "gurobi_options", "gurobi_time_limit",
                  "ipopt_tol", "ipopt_max_iter", "ipopt_max_time", "pycombina_warm_start", "collect_gurobi_nodes"]
@@ -172,11 +188,24 @@ def identity(job):
         if method in ("AS-MINMPC", "Mf", "Mo"):
             keys += ["prep_miqp"]
     algorithm = {k: o[k] for k in keys}
+    if method in ACADOS_METHODS:
+        algorithm["acados_template"] = acados_version()
     if method == "AS-MINMPC":
         algorithm["pycombina_warm_start"] = False
     effective = dict(scenario=scenario, method=method, horizon=job["horizon"],
                      algorithm=algorithm)
     return effective, digest(scenario), digest(effective)
+
+
+def acados_version():
+    """Commit of the acados installation (part of the identity of the acados runs)."""
+    try:
+        import acados_template
+        source = Path(acados_template.__file__).resolve().parents[3]
+        return subprocess.run(["git", "-C", str(source), "rev-parse", "HEAD"], capture_output=True,
+                              text=True, check=True).stdout.strip()
+    except Exception:  # No acados or no git checkout: runs are still identified by the options.
+        return "unknown"
 
 
 def run_path(job, directory):
@@ -229,7 +258,7 @@ def gurobi_node_count(path, stats):
 def simulate(job):
     effective, scenario_key, setting_key = identity(job)
     metadata = dict(job=job, effective=effective, scenario_key=scenario_key, setting_key=setting_key,
-                    preparation_applicable=job["method"] in ("AS-MINMPC", "Mo", "Mf"),
+                    preparation_applicable=job["method"] in ADVANCED_STEP_METHODS,
                     cost_convention="Actual applied-interval stage sum; no terminal cost or DT factor",
                     timing_convention="Wall seconds; housekeeping and optional node JSON I/O included; plant/result persistence excluded; one-time setup recorded separately",
                     fallback_count=0, fallback_used=False)
@@ -254,8 +283,15 @@ def simulate(job):
         model = problem.model
         mpc.FEASIBILITY_TOL = o["feasibility_tol"]
         logging.basicConfig(level=logging.INFO if o["solver_logs"] else logging.ERROR, format="%(message)s", force=True)
-        controller = rbc = solver = None
-        if method == "RBC":
+        controller = rbc = solver = acados = None
+        if method in ACADOS_METHODS:
+            # Unique C code per setting; compiled once per run (initialization time, not step time).
+            h = "" if job["horizon"] is None else f"_h{job['horizon']}"
+            name = f"bench_{ACADOS_METHODS[method]}_m{job['m']}_N{job['N']}{h}"
+            acados = mpc.AcadosController(problem, ACADOS_METHODS[method], binary_horizon=job["horizon"], name=name,
+                code_directory=ROOT / "tmp" / "chiller_benchmarks" / "acados", preparation=o["acados"]["preparation"],
+                options=o["acados"]["options"], soft_penalty=o["acados"]["soft_penalty"])
+        elif method == "RBC":
             if not config.use_active_flow:
                 raise ValueError("The existing RBC requires active-flow controls; use USE_ACTIVE_FLOW=True.")
             rbc = RuleBasedController(model)
@@ -281,7 +317,8 @@ def simulate(job):
         last = None
         for k in range(job["steps"]):
             start, prep, details = perf_counter(), 0.0, {}
-            phase, feedback_start = ("preparation" if controller is not None else "feedback"), start
+            phase, feedback_start = ("preparation" if controller is not None or method in ("acados-AS", "acados-Mf")
+                                     else "feedback"), start
             try:
                 if rbc is not None:
                     u, v = rbc(state)
@@ -303,6 +340,20 @@ def simulate(job):
                         lower, upper = ca.DM(problem.lbx), ca.DM(problem.ubx)
                         lower[problem.state_indices[0]] = state
                         upper[problem.state_indices[0]] = state
+                    if acados is not None:
+                        decision, prep, feedback, details = acados.step(
+                            state, previous, raw[k:k+job["N"]], filtered[k:k+job["N"]],
+                            allow_negative_initial_cooling=True)
+                        mpc.check_solution(problem, decision, parameter, state, ACADOS_METHODS[method],
+                                           check_nlp=acados.check_nlp,
+                                           M_f=job["horizon"] if method == "acados-Mf" else None, bounds=(lower, upper))
+                        u, v = applied_control(problem, decision)
+                        details["timings"].update(measured_preparation=prep, measured_feedback=feedback)
+                        phase = "simulation"
+                        state, _ = mpc.append_interval(record, model, state, u, v, raw[k], filtered[k], previous,
+                                                       prep, feedback, details)
+                        previous = v.copy()
+                        continue
                     if controller is not None:
                         prepared = controller.preparation_phase(guess, lower, upper, problem.lbg, problem.ubg,
                                                                predicted_state=state, previous_solution=last, p=parameter)
@@ -343,7 +394,9 @@ def simulate(job):
                     phase=phase, elapsed_s=elapsed, preparation_s=elapsed if phase == "preparation" else prep,
                     feedback_s=0.0 if phase == "preparation" else feedback if phase == "simulation" else perf_counter()-feedback_start,
                     details=mpc.compact_stats(details))
-                if o["mip_solver"] == "daqp" and method not in ("RBC", "CAMINO"):
+                if acados is not None:
+                    record["failure"]["native_solver"] = dict(name="acados", **mpc.compact_stats(acados.solver._last_nlp_stats))
+                elif o["mip_solver"] == "daqp" and method not in ("RBC", "CAMINO"):
                     phase_solver = controller.solver if controller is not None else solver
                     for native in (phase_solver._mip_solver, phase_solver._fixed_qp_solver):
                         if native is not None and native.name() in str(error):
@@ -432,7 +485,7 @@ def run_campaign(jobs, directory=RESULTS_DIRECTORY, *, overwrite=OVERWRITE, fres
                 record["failure"] = dict(step=0, message=process.stderr.strip() or process.stdout.strip()
                     or f"Worker exited {process.returncode}", type="WorkerFailure")
                 save_run(path, dict(job=job, effective=effective, scenario_key=scenario, setting_key=key,
-                    fallback_count=0, fallback_used=False, preparation_applicable=job["method"] in ("AS-MINMPC", "Mo", "Mf")),
+                    fallback_count=0, fallback_used=False, preparation_applicable=job["method"] in ADVANCED_STEP_METHODS),
                     record, [], [])
         else:
             execute(job, directory)
@@ -443,7 +496,7 @@ def run_campaign(jobs, directory=RESULTS_DIRECTORY, *, overwrite=OVERWRITE, fres
         reason = "" if meta["status"] == "completed" else ": " + meta["failure"]["message"].splitlines()[-1]
         native = (meta.get("failure") or {}).get("native_solver")
         if native is not None:
-            reason += f" (DAQP status {native.get('return_status', 'unknown')})"
+            reason += f" ({'acados' if native.get('name') == 'acados' else 'DAQP'} status {native.get('return_status', 'unknown')})"
         print(f"[{i}/{len(unique)}] {label}: {meta['status']} {meta['completed_steps']}/{job['steps']}{reason}", flush=True)
     return counts
 
@@ -456,7 +509,7 @@ def make_batch_jobs(cases, methods, mf_values, mo_values, repetitions, steps, op
         if batch == "pareto":
             jobs += make_jobs(cases, [m for m in methods if m != "CAMINO"], mf_values, mo_values, repetitions, steps, options)
         elif batch == "sweep":
-            jobs += make_jobs([sweep_case], [m for m in methods if m in ("AS-MINMPC", "Mo", "Mf")],
+            jobs += make_jobs([sweep_case], [m for m in methods if m in ADVANCED_STEP_METHODS],
                               sweep_values, sweep_values, repetitions, steps, options)
         elif batch == "camino":
             if "CAMINO" in methods:
